@@ -10,6 +10,9 @@ pub struct ScrollData {
     pub active: bool,
     pub split: bool,
     pub pos: usize,
+    /// Row within the (wrapped) history line at `pos`. Screens that do not
+    /// wrap at draw time leave it at zero.
+    pub row: usize,
     pub scroll_lock: bool,
     pub hilite: Option<Regex>,
     pub allow_split: bool,
@@ -23,6 +26,7 @@ impl ScrollData {
             active: false,
             split: false,
             pos: 0,
+            row: 0,
             scroll_lock: false,
             hilite: None,
             allow_split: settings.get(SCROLL_SPLIT).unwrap_or(true),
@@ -34,6 +38,7 @@ impl ScrollData {
         self.active = false;
         self.split = false;
         self.hilite = None;
+        self.row = 0;
         self.pos = if history.is_empty() {
             0
         } else {

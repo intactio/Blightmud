@@ -25,6 +25,9 @@ use termion::cursor;
 use super::UserInterface;
 
 const SCROLL_LIVE_BUFFER_SIZE: u16 = 10;
+
+/// A screen row in the output: `(history line, row within the wrapped line)`.
+type RowPos = (usize, usize);
 const PROMPT_HEIGHT: u16 = 1;
 const STATUS_HEIGHT_MIN: u16 = 0;
 const STATUS_HEIGHT_MAX: u16 = 5;
@@ -289,28 +292,15 @@ impl UserInterface for SplitScreen {
         if line.flags.screen_clear {
             self.clear_output_area().ok();
         }
-        let raw = match line.print_line() {
-            Some(r) => r,
-            None => return,
-        };
-        if !line.is_utf8() || raw.trim().is_empty() {
-            self.print_line(line.clone());
-        } else {
-            let padding = if self.show_tags { 2 } else { 0 };
-            let segments: Vec<String> = wrap_line(raw, self.width as usize, padding)
-                .into_iter()
-                .map(str::to_string)
-                .collect();
-            let count = segments.len();
-            let cur_line = self.history.len();
-            for segment in segments {
-                let mut entry = line.clone();
-                entry.set_content(&segment);
-                self.print_line(entry);
-            }
-            if self.scroll_data.scroll_lock && count > self.height as usize {
-                self.scroll_to(cur_line).ok();
-            }
+        if line.print_line().is_none() {
+            return;
+        }
+        // The history keeps the line as received; it is wrapped to the
+        // current width whenever it is drawn, so a resize re-wraps it.
+        let cur_line = self.history.len();
+        let count = self.print_line(line.clone());
+        if self.scroll_data.scroll_lock && count > self.height as usize {
+            self.scroll_to(cur_line).ok();
         }
     }
 
@@ -402,13 +392,7 @@ impl UserInterface for SplitScreen {
                 line,
                 Fg(color::Reset),
             );
-            for line in wrap_line(
-                line,
-                self.width as usize,
-                if self.show_tags { 2 } else { 0 },
-            ) {
-                self.print_line(line.to_internal_line());
-            }
+            self.print_line(line.to_internal_line());
         }
     }
 
@@ -435,14 +419,12 @@ impl UserInterface for SplitScreen {
         }
         self.redraw_prompt();
 
-        let output_range = self.output_range();
-        let output_start_index = self.history.len() as i32 - output_range as i32;
-        if output_start_index >= 0 {
-            let output_start_index = output_start_index as usize;
-            for i in 0..output_range {
-                let index = output_start_index + i as usize;
-                let line_no = self.output_start_line + i;
-                let rendered = self.render_history_line(index);
+        let output_range = self.output_range() as usize;
+        let start = self.rows_back(self.end_pos(), output_range);
+        let rows = self.rows_from(start, output_range);
+        if rows.len() == output_range {
+            for (i, rendered) in rows.iter().enumerate() {
+                let line_no = self.output_start_line + i as u16;
                 write!(
                     self.screen,
                     "{}{}{}",
@@ -452,8 +434,7 @@ impl UserInterface for SplitScreen {
                 )?;
             }
         } else {
-            for i in 0..self.history.len() {
-                let rendered = self.render_history_line(i);
+            for rendered in rows {
                 write!(
                     self.screen,
                     "{}\n{}",
@@ -492,13 +473,12 @@ impl UserInterface for SplitScreen {
     fn scroll_down(&mut self) -> Result<()> {
         self.scroll_data.clamp(&self.history);
         if self.scroll_data.active {
-            let output_range = self.scroll_range() as i32;
-            let max_start_index: i32 = self.history.len() as i32 - output_range;
-            let new_start_index = self.scroll_data.pos + 5;
-            if new_start_index >= max_start_index as usize {
+            let output_range = self.scroll_range() as usize;
+            let new_start = self.rows_forward(self.scroll_pos(), 5);
+            if self.rows_until_end(new_start, output_range) <= output_range {
                 self.reset_scroll()?;
             } else {
-                self.scroll_data.pos = new_start_index;
+                self.set_scroll_pos(new_start);
                 self.draw_scroll()?;
             }
         }
@@ -511,11 +491,12 @@ impl UserInterface for SplitScreen {
 
     fn scroll_to(&mut self, row: usize) -> Result<()> {
         self.scroll_data.clamp(&self.history);
-        if self.history.len() > self.scroll_range() as usize {
-            let max_start_index = self.history.len() as i32 - self.scroll_range() as i32;
-            if max_start_index > 0 && row < max_start_index as usize {
+        // `row` is a history line; the line may span several screen rows.
+        let output_range = self.scroll_range() as usize;
+        if self.rows_until_end((0, 0), output_range) > output_range {
+            if self.rows_until_end((row, 0), output_range) > output_range {
                 self.init_scroll()?;
-                self.scroll_data.pos = row;
+                self.set_scroll_pos((row, 0));
                 self.draw_scroll()?;
             } else {
                 self.reset_scroll()?;
@@ -525,9 +506,10 @@ impl UserInterface for SplitScreen {
     }
 
     fn scroll_top(&mut self) -> Result<()> {
-        if self.history.len() as u16 >= self.output_line {
+        let output_line = self.output_line as usize;
+        if self.rows_until_end((0, 0), output_line) >= output_line {
             self.init_scroll()?;
-            self.scroll_data.pos = 0;
+            self.set_scroll_pos((0, 0));
             self.draw_scroll()?;
         }
         Ok(())
@@ -536,12 +518,14 @@ impl UserInterface for SplitScreen {
     fn scroll_up(&mut self) -> Result<()> {
         self.scroll_data.clamp(&self.history);
         let output_range: usize = self.scroll_range() as usize;
-        if self.history.len() > output_range {
+        if self.rows_until_end((0, 0), output_range) > output_range {
             if !self.scroll_data.active {
                 self.init_scroll()?;
-                self.scroll_data.pos = self.history.len() - output_range;
+                let start = self.rows_back(self.end_pos(), output_range);
+                self.set_scroll_pos(start);
             }
-            self.scroll_data.pos -= self.scroll_data.pos.min(5);
+            let start = self.rows_back(self.scroll_pos(), 5);
+            self.set_scroll_pos(start);
             self.draw_scroll()?;
         }
         Ok(())
@@ -549,13 +533,19 @@ impl UserInterface for SplitScreen {
 
     fn find_up(&mut self, pattern: &Regex) -> Result<()> {
         self.scroll_data.clamp(&self.history);
-        let pos = if self.scroll_data.active {
-            self.scroll_data.pos
-        } else if self.history.len() > self.scroll_range() as usize {
-            self.history.len() - self.scroll_range() as usize
+        // Search the history lines above the top screen row. A line only
+        // partly scrolled off the top is searched too.
+        let top = if self.scroll_data.active {
+            self.scroll_pos()
         } else {
-            self.history.len()
+            let output_range = self.scroll_range() as usize;
+            self.rows_back(self.end_pos(), output_range)
         };
+        let pos = match top {
+            (line, 0) => line,
+            (line, _) => line + 1,
+        }
+        .min(self.history.len());
         if let Some(line) = self.history.find_backward(pattern, pos) {
             self.scroll_data.hilite = Some(pattern.clone());
             self.scroll_to(0.max(line))?;
@@ -790,8 +780,7 @@ impl SplitScreen {
         })
     }
 
-    fn render_history_line(&self, index: usize) -> String {
-        let line = self.history.get(index);
+    fn render_line(&self, line: &Line) -> String {
         if self.show_tags {
             line.tagged_line().unwrap_or_default()
         } else {
@@ -799,27 +788,161 @@ impl SplitScreen {
         }
     }
 
-    fn print_line(&mut self, line: Line) {
-        let masked = line.is_masked(&self.tag_mask);
-        self.history.append_line(line.clone());
-        if masked {
-            return;
+    /// The text of `line` wrapped to the current width, or `None` when the
+    /// line is drawn as a single unwrapped row (gagged, blank or not UTF-8).
+    fn wrap_segments<'a>(&self, line: &'a Line) -> Option<Vec<&'a str>> {
+        let raw = line.print_line()?;
+        if !line.is_utf8() || raw.trim().is_empty() {
+            return None;
         }
-        let rendered = if self.show_tags {
-            line.tagged_line().unwrap_or_default()
+        let padding = if self.show_tags { 2 } else { 0 };
+        let segments = wrap_line(raw, self.width as usize, padding);
+        if segments.is_empty() {
+            None
         } else {
-            line.print_line().unwrap_or_default().to_string()
-        };
-        if self.scroll_data.not_scrolled_or_split() {
-            write!(
-                self.screen,
-                "{}\r\n{}{}",
-                termion::cursor::Goto(1, self.output_line),
-                &rendered,
-                self.goto_prompt(),
-            )
-            .unwrap();
+            Some(segments)
         }
+    }
+
+    /// The screen rows `line` occupies at the current width, rendered.
+    fn line_rows(&self, line: &Line) -> Vec<String> {
+        match self.wrap_segments(line) {
+            None => vec![self.render_line(line)],
+            Some(segments) if !self.show_tags => segments.into_iter().map(str::to_string).collect(),
+            Some(segments) => segments
+                .into_iter()
+                .map(|segment| {
+                    let mut entry = line.clone();
+                    entry.set_content(segment);
+                    self.render_line(&entry)
+                })
+                .collect(),
+        }
+    }
+
+    /// Number of screen rows history line `index` occupies (at least one).
+    fn row_count(&self, index: usize) -> usize {
+        self.wrap_segments(self.history.get(index))
+            .map_or(1, |segments| segments.len())
+    }
+
+    // Positions in the output are `(history line, row within that line)`.
+    // Lines are only wrapped when drawn, so a position stays on the same
+    // text when the width changes. `(history.len(), 0)` is the end.
+
+    fn end_pos(&self) -> RowPos {
+        (self.history.len(), 0)
+    }
+
+    fn normalize_pos(&self, (line, row): RowPos) -> RowPos {
+        if line >= self.history.len() {
+            self.end_pos()
+        } else {
+            (line, row.min(self.row_count(line) - 1))
+        }
+    }
+
+    /// The position `n` rows before `pos`, stopping at the first row.
+    fn rows_back(&self, pos: RowPos, n: usize) -> RowPos {
+        let (mut line, mut row) = self.normalize_pos(pos);
+        let mut n = n;
+        if n == 0 {
+            return (line, row);
+        }
+        loop {
+            if row >= n {
+                return (line, row - n);
+            }
+            n -= row;
+            if line == 0 {
+                return (0, 0);
+            }
+            line -= 1;
+            row = self.row_count(line);
+        }
+    }
+
+    /// The position `n` rows after `pos`, stopping at the end.
+    fn rows_forward(&self, pos: RowPos, n: usize) -> RowPos {
+        let (mut line, mut row) = self.normalize_pos(pos);
+        let mut n = n;
+        while n > 0 && line < self.history.len() {
+            let left = self.row_count(line) - row;
+            if n < left {
+                return (line, row + n);
+            }
+            n -= left;
+            line += 1;
+            row = 0;
+        }
+        (line.min(self.history.len()), 0)
+    }
+
+    /// Rows from `pos` to the end, counted only until `limit` is passed so
+    /// a long history is not wrapped in full.
+    fn rows_until_end(&self, pos: RowPos, limit: usize) -> usize {
+        let (line, row) = self.normalize_pos(pos);
+        if line >= self.history.len() {
+            return 0;
+        }
+        let mut total = self.row_count(line) - row;
+        let mut index = line + 1;
+        while total <= limit && index < self.history.len() {
+            total += self.row_count(index);
+            index += 1;
+        }
+        total
+    }
+
+    /// Up to `n` rendered rows starting at `pos`.
+    fn rows_from(&self, pos: RowPos, n: usize) -> Vec<String> {
+        let (mut line, row) = self.normalize_pos(pos);
+        let mut rows = Vec::with_capacity(n);
+        let mut skip = row;
+        while rows.len() < n && line < self.history.len() {
+            let line_rows = self.line_rows(self.history.get(line));
+            rows.extend(line_rows.into_iter().skip(skip).take(n - rows.len()));
+            skip = 0;
+            line += 1;
+        }
+        rows
+    }
+
+    fn scroll_pos(&self) -> RowPos {
+        (self.scroll_data.pos, self.scroll_data.row)
+    }
+
+    fn set_scroll_pos(&mut self, (line, row): RowPos) {
+        self.scroll_data.pos = line;
+        self.scroll_data.row = row;
+    }
+
+    /// Appends `line` to the history and draws it. Returns the number of
+    /// screen rows it took.
+    fn print_line(&mut self, line: Line) -> usize {
+        let masked = line.is_masked(&self.tag_mask);
+        let rows = if masked {
+            Vec::new()
+        } else {
+            self.line_rows(&line)
+        };
+        self.history.append_line(line);
+        if masked {
+            return 0;
+        }
+        if self.scroll_data.not_scrolled_or_split() {
+            let mut out = String::new();
+            for rendered in &rows {
+                out.push_str(&format!(
+                    "{}\r\n{}",
+                    termion::cursor::Goto(1, self.output_line),
+                    rendered,
+                ));
+            }
+            out.push_str(&self.goto_prompt());
+            write!(self.screen, "{out}").unwrap();
+        }
+        rows.len()
     }
 
     /// The height the input area wants for `row_count` rows of content.
@@ -966,16 +1089,10 @@ impl SplitScreen {
 
     fn draw_scroll(&mut self) -> Result<()> {
         let output_range = self.scroll_range();
-        for i in 0..output_range {
-            let index = self.scroll_data.pos + i as usize;
-            if index >= self.history.len() {
-                // History has been trimmed during scrolling
-                // TODO: It should be possible to lock history during render perhaps?
-                // The lock would prevent the drain function until scrolls is done.
-                break;
-            }
-            let line_no = self.output_start_line + i;
-            let mut rendered = self.render_history_line(index);
+        // Stops early if the history has been trimmed during scrolling.
+        let rows = self.rows_from(self.scroll_pos(), output_range as usize);
+        for (i, mut rendered) in rows.into_iter().enumerate() {
+            let line_no = self.output_start_line + i as u16;
             if let Some(pattern) = &self.scroll_data.hilite {
                 rendered = pattern
                     .replace_all(
@@ -1366,5 +1483,155 @@ mod screen_test {
             screen.goto_prompt(),
             format!("{}", termion::cursor::Goto(2, screen.prompt_line + 2))
         );
+    }
+
+    // ---- Re-wrapping on resize ------------------------------------------
+    //
+    // Output lines are stored whole and wrapped to the width they are drawn
+    // at, so a resize re-wraps the scrollback instead of keeping the width
+    // the lines arrived at.
+
+    #[test]
+    fn output_line_is_stored_whole_and_wrapped_when_drawn() {
+        let (mut screen, _sink) = test_screen(20, 1);
+        screen.print_output(&Line::from("aaaa bbbb cccc dddd eeee ffff"));
+        assert_eq!(screen.history.len(), 1);
+        assert_eq!(
+            screen.history.get(0).line(),
+            "aaaa bbbb cccc dddd eeee ffff"
+        );
+        let text = "aaaa bbbb cccc dddd eeee ffff";
+        assert_eq!(screen.row_count(0), wrap_line(text, 20, 0).len());
+        screen.width = 10;
+        assert_eq!(screen.row_count(0), wrap_line(text, 10, 0).len());
+        assert!(screen.row_count(0) > 2);
+        screen.width = 80;
+        assert_eq!(screen.row_count(0), 1);
+    }
+
+    #[test]
+    fn resize_redraws_scrollback_at_the_new_width() {
+        let (mut screen, sink) = test_screen(40, 1);
+        screen.print_output(&Line::from("alpha beta gamma delta epsilon"));
+        assert!(rendered(&sink).contains("alpha beta gamma delta epsilon"));
+
+        sink.lock().unwrap().clear();
+        screen.width = 12;
+        screen.reset_scroll().unwrap();
+        let out = rendered(&sink);
+        let rows = wrap_line("alpha beta gamma delta epsilon", 12, 0);
+        assert!(rows.len() >= 3);
+        for row in rows {
+            assert!(out.contains(&format!("\n{row}")), "{row:?} in {out:?}");
+        }
+        assert!(!out.contains("alpha beta gamma"), "{out:?}");
+
+        // Growing again joins the rows back up.
+        sink.lock().unwrap().clear();
+        screen.width = 40;
+        screen.reset_scroll().unwrap();
+        assert!(rendered(&sink).contains("alpha beta gamma delta epsilon"));
+    }
+
+    #[test]
+    fn wide_and_coloured_lines_rewrap_by_display_width() {
+        let (mut screen, _sink) = test_screen(10, 1);
+        // Ten double-width characters inside a colour code: 20 columns.
+        screen.print_output(&Line::from("\x1b[31m가나다라마바사아자차"));
+        assert_eq!(screen.row_count(0), 2);
+        screen.width = 6;
+        assert_eq!(screen.row_count(0), 4);
+        let rows = screen.rows_from((0, 0), 10);
+        assert_eq!(rows.len(), 4);
+        assert!(rows[0].starts_with("\x1b[31m가나다"));
+        assert_eq!(rows[3], "차");
+    }
+
+    #[test]
+    fn sent_lines_rewrap_too() {
+        let (mut screen, _sink) = test_screen(40, 1);
+        screen.print_send(&Line::from("look at the very long command"));
+        assert_eq!(screen.history.len(), 1);
+        screen.width = 12;
+        assert!(screen.row_count(0) > 1);
+    }
+
+    #[test]
+    fn tagged_rows_keep_the_tag_on_every_row() {
+        let (mut screen, _sink) = test_screen(12, 1);
+        screen.show_tags = true;
+        screen.print_output(&Line::from("alpha beta gamma delta"));
+        let rows = screen.rows_from((0, 0), 10);
+        assert!(rows.len() > 1);
+        assert!(rows.iter().all(|r| r.starts_with("  ")), "{rows:?}");
+    }
+
+    /// Fill the history with `n` lines that each wrap to two rows at width 8.
+    fn two_row_lines(screen: &mut SplitScreen, n: usize) {
+        for i in 0..n {
+            screen.print_output(&Line::from(format!("{i:02}-aaaa {i:02}-bbbb").as_str()));
+        }
+        assert_eq!(screen.history.len(), n);
+        assert_eq!(screen.row_count(0), 2);
+    }
+
+    #[test]
+    fn scrolling_moves_by_screen_rows() {
+        let (mut screen, _sink) = test_screen(8, 1);
+        two_row_lines(&mut screen, 40);
+        let range = screen.scroll_range() as usize;
+
+        screen.scroll_up().unwrap();
+        assert!(screen.scroll_data.active);
+        assert_eq!(screen.rows_until_end(screen.scroll_pos(), 1000), range + 5);
+
+        screen.scroll_up().unwrap();
+        assert_eq!(screen.rows_until_end(screen.scroll_pos(), 1000), range + 10);
+
+        screen.scroll_down().unwrap();
+        assert_eq!(screen.rows_until_end(screen.scroll_pos(), 1000), range + 5);
+
+        // Back at the bottom the scroll ends.
+        screen.scroll_down().unwrap();
+        assert!(!screen.scroll_data.active);
+    }
+
+    #[test]
+    fn scroll_to_and_find_work_on_history_lines() {
+        let (mut screen, _sink) = test_screen(8, 1);
+        two_row_lines(&mut screen, 40);
+
+        let re = crate::model::Regex::new("^05-aaaa", None).unwrap();
+        screen.find_up(&re).unwrap();
+        assert!(screen.scroll_data.active);
+        assert_eq!(screen.scroll_pos(), (5, 0));
+
+        // A line in the middle of a wrapped line stays searchable.
+        let re = crate::model::Regex::new("03-bbbb", None).unwrap();
+        screen.find_up(&re).unwrap();
+        assert_eq!(screen.scroll_pos(), (3, 0));
+
+        let re = crate::model::Regex::new("^10-", None).unwrap();
+        screen.find_down(&re).unwrap();
+        assert_eq!(screen.scroll_pos(), (10, 0));
+
+        screen.scroll_top().unwrap();
+        assert_eq!(screen.scroll_pos(), (0, 0));
+    }
+
+    #[test]
+    fn row_positions_walk_across_wrapped_lines() {
+        let (mut screen, _sink) = test_screen(8, 1);
+        two_row_lines(&mut screen, 3);
+        assert_eq!(screen.rows_back(screen.end_pos(), 1), (2, 1));
+        assert_eq!(screen.rows_back(screen.end_pos(), 3), (1, 1));
+        assert_eq!(screen.rows_back(screen.end_pos(), 100), (0, 0));
+        assert_eq!(screen.rows_forward((0, 1), 2), (1, 1));
+        assert_eq!(screen.rows_forward((0, 0), 100), screen.end_pos());
+        assert_eq!(screen.rows_until_end((1, 1), 100), 3);
+        // A row past the end of a line (after a widening) is clamped.
+        screen.width = 80;
+        assert_eq!(screen.normalize_pos((1, 1)), (1, 0));
+        assert_eq!(screen.rows_from((0, 0), 10).len(), 3);
     }
 }
