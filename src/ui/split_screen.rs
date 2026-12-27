@@ -5,7 +5,7 @@ use super::scroll_data::ScrollData;
 use super::top_area::{
     self, row_names, TopArea, TopPrefix, TopPrefixStyle, TopRenderContext, TopRowBody,
 };
-use super::user_interface::TerminalSizeError;
+use super::user_interface::{TerminalSizeError, MIN_TERMINAL_WIDTH};
 use super::wrap_line;
 use crate::io::SaveData;
 use crate::model::{
@@ -17,6 +17,7 @@ use crate::{
     tools::printable_chars::PrintableCharsIterator, ui::ansi::*,
 };
 use anyhow::Result;
+use log::warn;
 use std::collections::HashSet;
 use std::io::Write;
 use termion::color::{self, Bg, Fg};
@@ -68,7 +69,7 @@ impl StatusArea {
     }
 
     fn clamp_index(&self, index: usize) -> usize {
-        index.clamp(0, self.status_lines.len() - 1)
+        index.min(self.status_lines.len().saturating_sub(1))
     }
 
     fn set_height(&mut self, height: u16, start_line: u16) {
@@ -91,6 +92,10 @@ impl StatusArea {
     }
 
     fn set_status_line(&mut self, index: usize, line: String) {
+        // A very short terminal leaves no rows for the status area.
+        if self.status_lines.is_empty() {
+            return;
+        }
         let index = self.clamp_index(index);
         if !line.trim().is_empty() {
             self.status_lines[index] = Some(line);
@@ -104,6 +109,9 @@ impl StatusArea {
     }
 
     fn redraw_line(&mut self, screen: &mut impl Write, line_no: usize) -> Result<()> {
+        if self.status_lines.is_empty() {
+            return Ok(());
+        }
         let line_no = self.clamp_index(line_no);
         let index = self.start_line as usize + line_no;
 
@@ -199,93 +207,9 @@ pub struct SplitScreen {
 
 impl UserInterface for SplitScreen {
     fn setup(&mut self) -> Result<()> {
-        self.reset()?;
-
-        let settings = Settings::try_load()?;
-
         // Get params in case screen resized
         let (width, height) = termion::terminal_size()?;
-        if width > 0 && height > 0 {
-            self.width = width;
-            self.height = height;
-
-            // Reconcile built-in top row config with current settings.
-            // Each visible row consumes one screen line above the output
-            // area. Inline tabs mode hides the dedicated indicator row
-            // and decorates the host_status row at render time instead.
-            let hide_topbar = settings.get(HIDE_TOPBAR)?;
-            let brand = settings.get(TAB_INDICATOR_BRAND)?;
-            self.inline_tabs_setting = settings.get(TAB_INDICATOR_INLINE)?;
-            let inline_with_topbar = self.inline_tabs_setting && !hide_topbar;
-            let show_indicator = settings.get(TAB_INDICATOR_VISIBLE)?
-                && self.tabs_metadata.len() > 1
-                && !inline_with_topbar;
-
-            if let Some(idx) = self.top_area.find(row_names::TAB_INDICATOR) {
-                if let Some(row) = self.top_area.get_mut(idx) {
-                    row.visible = show_indicator;
-                    row.prefix = Some(if brand {
-                        TopPrefix {
-                            text: " Blightmud ".to_string(),
-                            style: TopPrefixStyle::Brand,
-                        }
-                    } else {
-                        TopPrefix {
-                            text: String::new(),
-                            style: TopPrefixStyle::Plain,
-                        }
-                    });
-                }
-            }
-            if let Some(idx) = self.top_area.find(row_names::HOST_STATUS) {
-                if let Some(row) = self.top_area.get_mut(idx) {
-                    row.visible = !hide_topbar;
-                }
-            }
-            // The top area's height is only known once the rows above have
-            // been reconciled, and it is an input to every other boundary.
-            // Fit the requested status area into the (possibly resized)
-            // terminal, keeping room for the output.
-            let top_rows = self.top_area.visible_row_count();
-            let status_request = self
-                .status_area_requested
-                .min(status_height_limit(height, top_rows));
-            let layout = ScreenLayout::compute(height, top_rows, status_request, INPUT_HEIGHT_MIN)
-                .ok_or(TerminalSizeError)?;
-
-            self.output_start_line = layout.output_start_line;
-            self.output_line = layout.output_line;
-            self.mud_prompt_line = layout.mud_prompt_line;
-            self.prompt_line = layout.input_start_line;
-
-            // The layout may have taken rows away from the status area to keep
-            // the output region renderable. The requested height is kept, so
-            // growing the terminal again restores it, and so are the line
-            // contents.
-            self.status_area.resize(layout.status_height);
-            self.status_area.update_pos(self.mud_prompt_line + 1);
-
-            write!(
-                self.screen,
-                "{}{}",
-                ScrollRegion(self.output_start_line, self.output_line),
-                DisableOriginMode
-            )
-            .unwrap(); // Set scroll region, non origin mode
-            self.redraw_top_area()?;
-            self.reset_scroll()?;
-            self.redraw_status_area()?;
-            self.screen.flush()?;
-            write!(
-                self.screen,
-                "{}{}",
-                termion::cursor::Goto(1, self.output_start_line),
-                termion::cursor::Save
-            )?;
-            Ok(())
-        } else {
-            Err(TerminalSizeError.into())
-        }
+        self.setup_with_size(width, height)
     }
 
     fn print_error(&mut self, output: &str) {
@@ -610,7 +534,7 @@ impl UserInterface for SplitScreen {
             self.top_area.visible_row_count(),
         ));
         self.status_area
-            .set_height(height, self.height - height - PROMPT_HEIGHT);
+            .set_height(height, self.height.saturating_sub(height + PROMPT_HEIGHT));
         self.setup()?;
         let input_str = self.prompt_input.as_str().to_owned();
         self.print_prompt_input(&input_str, self.prompt_input_pos);
@@ -759,6 +683,10 @@ impl SplitScreen {
     pub fn new(screen: Box<dyn Write>, history: History) -> Result<Self> {
         let (width, height) = termion::terminal_size()?;
 
+        if width < MIN_TERMINAL_WIDTH {
+            return Err(TerminalSizeError.into());
+        }
+
         // `setup()` recomputes this from the live top-area row count before
         // anything is drawn; the initial guess only has to be self-consistent.
         let top_rows = TopArea::new_default().visible_row_count();
@@ -795,6 +723,97 @@ impl SplitScreen {
             tabs_metadata: Vec::new(),
             inline_tabs_setting: false,
         })
+    }
+
+    /// Lays the screen out for a terminal of `width` x `height` and redraws it.
+    ///
+    /// A pane can report no size at all, or one too small to draw in, while it
+    /// is being moved or resized. The screen is then left as it was: the
+    /// terminal signals the next size change, which ends up here again.
+    fn setup_with_size(&mut self, width: u16, height: u16) -> Result<()> {
+        let settings = Settings::try_load()?;
+
+        // Reconcile built-in top row config with current settings.
+        // Each visible row consumes one screen line above the output
+        // area. Inline tabs mode hides the dedicated indicator row
+        // and decorates the host_status row at render time instead.
+        let hide_topbar = settings.get(HIDE_TOPBAR)?;
+        let brand = settings.get(TAB_INDICATOR_BRAND)?;
+        self.inline_tabs_setting = settings.get(TAB_INDICATOR_INLINE)?;
+        let inline_with_topbar = self.inline_tabs_setting && !hide_topbar;
+        let show_indicator = settings.get(TAB_INDICATOR_VISIBLE)?
+            && self.tabs_metadata.len() > 1
+            && !inline_with_topbar;
+
+        if let Some(idx) = self.top_area.find(row_names::TAB_INDICATOR) {
+            if let Some(row) = self.top_area.get_mut(idx) {
+                row.visible = show_indicator;
+                row.prefix = Some(if brand {
+                    TopPrefix {
+                        text: " Blightmud ".to_string(),
+                        style: TopPrefixStyle::Brand,
+                    }
+                } else {
+                    TopPrefix {
+                        text: String::new(),
+                        style: TopPrefixStyle::Plain,
+                    }
+                });
+            }
+        }
+        if let Some(idx) = self.top_area.find(row_names::HOST_STATUS) {
+            if let Some(row) = self.top_area.get_mut(idx) {
+                row.visible = !hide_topbar;
+            }
+        }
+        // The top area's height is only known once the rows above have
+        // been reconciled, and it is an input to every other boundary.
+        // Fit the requested status area into the (possibly resized)
+        // terminal, keeping room for the output.
+        let top_rows = self.top_area.visible_row_count();
+        let status_request = self
+            .status_area_requested
+            .min(status_height_limit(height, top_rows));
+        let layout = ScreenLayout::compute(height, top_rows, status_request, INPUT_HEIGHT_MIN)
+            .filter(|_| width >= MIN_TERMINAL_WIDTH);
+        let Some(layout) = layout else {
+            warn!("Ignoring unusable terminal size {width}x{height}");
+            return Ok(());
+        };
+
+        self.reset()?;
+        self.width = width;
+        self.height = height;
+        self.output_start_line = layout.output_start_line;
+        self.output_line = layout.output_line;
+        self.mud_prompt_line = layout.mud_prompt_line;
+        self.prompt_line = layout.input_start_line;
+
+        // The layout may have taken rows away from the status area to keep
+        // the output region renderable. The requested height is kept, so
+        // growing the terminal again restores it, and so are the line
+        // contents.
+        self.status_area.resize(layout.status_height);
+        self.status_area.update_pos(self.mud_prompt_line + 1);
+
+        write!(
+            self.screen,
+            "{}{}",
+            ScrollRegion(self.output_start_line, self.output_line),
+            DisableOriginMode
+        )
+        .unwrap(); // Set scroll region, non origin mode
+        self.redraw_top_area()?;
+        self.reset_scroll()?;
+        self.redraw_status_area()?;
+        self.screen.flush()?;
+        write!(
+            self.screen,
+            "{}{}",
+            termion::cursor::Goto(1, self.output_start_line),
+            termion::cursor::Save
+        )?;
+        Ok(())
     }
 
     fn render_line(&self, line: &Line) -> String {
@@ -1410,6 +1429,70 @@ mod screen_test {
 
     fn rendered(sink: &Arc<Mutex<Vec<u8>>>) -> String {
         String::from_utf8(sink.lock().unwrap().clone()).unwrap()
+    }
+
+    /// A terminal can be resized to nothing (or nearly so) while its pane is
+    /// being moved around. That must not end the session, and must not leave a
+    /// half cleared screen behind.
+    #[test]
+    fn resize_to_unusable_size_keeps_the_previous_layout() {
+        let _files = crate::tools::patch::CONFIG_FILES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let (mut screen, sink) = test_screen(80, 1);
+        screen.setup_with_size(80, 24).unwrap();
+        screen.print_output(&Line::from("before the resize"));
+        let before = (
+            screen.output_start_line,
+            screen.output_line,
+            screen.prompt_line,
+        );
+
+        for (width, height) in [(0, 0), (0, 24), (80, 0), (1, 24), (80, 1), (80, 4)] {
+            sink.lock().unwrap().clear();
+            screen
+                .setup_with_size(width, height)
+                .unwrap_or_else(|err| panic!("{width}x{height}: {err}"));
+            assert_eq!((screen.width(), screen.height()), (80, 24));
+            assert_eq!(
+                (
+                    screen.output_start_line,
+                    screen.output_line,
+                    screen.prompt_line
+                ),
+                before
+            );
+            assert_eq!(rendered(&sink), "", "{width}x{height} drew something");
+        }
+
+        // Output that arrives in the meantime is there once the size is back.
+        screen.print_output(&Line::from("while too small"));
+        sink.lock().unwrap().clear();
+        screen.setup_with_size(100, 30).unwrap();
+        assert_eq!((screen.width(), screen.height()), (100, 30));
+        let out = rendered(&sink);
+        assert!(out.contains("before the resize"), "{out:?}");
+        assert!(out.contains("while too small"), "{out:?}");
+    }
+
+    /// Everything a script does every second keeps working at any size.
+    #[test]
+    fn no_terminal_size_panics() {
+        let _files = crate::tools::patch::CONFIG_FILES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let (mut screen, _sink) = test_screen(80, 1);
+        for width in [0, 1, 2, 3, 6, 80] {
+            for height in [0, 1, 4, 5, 6, 8, 24] {
+                screen.setup_with_size(width, height).unwrap();
+                screen.set_status_line(0, "상태 줄".to_string()).unwrap();
+                screen.set_status_line(9, "마지막 줄".to_string()).unwrap();
+                screen.print_output(&Line::from("그림자가 북쪽으로 갑니다. a b c"));
+                screen.print_prompt_input("한글 입력", 5);
+                screen.scroll_up().unwrap();
+                screen.reset_scroll().unwrap();
+            }
+        }
     }
 
     /// The default configuration must not take the row path at all.

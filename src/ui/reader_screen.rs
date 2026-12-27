@@ -1,6 +1,7 @@
 use std::io::Write;
 
 use anyhow::Result;
+use log::warn;
 use termion::{
     clear,
     cursor::{self, Goto},
@@ -13,8 +14,10 @@ use crate::{
 };
 
 use super::{
-    history::History, scroll_data::ScrollData, user_interface::TerminalSizeError, wrap_line,
-    UserInterface,
+    history::History,
+    scroll_data::ScrollData,
+    user_interface::{TerminalSizeError, MIN_TERMINAL_WIDTH},
+    wrap_line, UserInterface,
 };
 
 pub struct ReaderScreen {
@@ -28,9 +31,17 @@ pub struct ReaderScreen {
     prompt_input: Option<(String, usize)>,
 }
 
+/// One output row above the prompt row is the least there is to draw.
+fn is_usable_size(width: u16, height: u16) -> bool {
+    width >= MIN_TERMINAL_WIDTH && height >= 2
+}
+
 impl ReaderScreen {
     pub fn new(screen: Box<dyn Write>, history: History) -> Result<Self> {
         let (width, height) = termion::terminal_size()?;
+        if !is_usable_size(width, height) {
+            return Err(TerminalSizeError.into());
+        }
         let output_line = height - 1;
         let prompt_line = height;
         let scroll_data = ScrollData::new();
@@ -44,6 +55,30 @@ impl ReaderScreen {
             height,
             prompt_input: None,
         })
+    }
+
+    /// Lays the screen out for the given size, or leaves it as it was when the
+    /// terminal (momentarily) has no usable size.
+    fn setup_with_size(&mut self, width: u16, height: u16) -> Result<()> {
+        if !is_usable_size(width, height) {
+            warn!("Ignoring unusable terminal size {width}x{height}");
+            return Ok(());
+        }
+        self.reset()?;
+        self.output_line = height - 1;
+        self.prompt_line = height;
+        self.width = width;
+        self.height = height;
+        write!(
+            self.screen,
+            "{}{}{}",
+            ScrollRegion(1, self.output_line),
+            DisableOriginMode,
+            cursor::Goto(1, self.prompt_line),
+        )?;
+        self.reset_scroll()?;
+        self.screen.flush()?;
+        Ok(())
     }
 
     #[inline]
@@ -158,26 +193,8 @@ impl ReaderScreen {
 
 impl UserInterface for ReaderScreen {
     fn setup(&mut self) -> Result<()> {
-        self.reset()?;
         let (width, height) = termion::terminal_size()?;
-        if width > 0 && height > 0 {
-            self.output_line = height - 1;
-            self.prompt_line = height;
-            self.width = width;
-            self.height = height;
-            write!(
-                self.screen,
-                "{}{}{}",
-                ScrollRegion(1, self.output_line),
-                DisableOriginMode,
-                cursor::Goto(1, self.prompt_line),
-            )?;
-            self.reset_scroll()?;
-            self.screen.flush()?;
-            Ok(())
-        } else {
-            Err(TerminalSizeError.into())
-        }
+        self.setup_with_size(width, height)
     }
 
     fn print_error(&mut self, output: &str) {
@@ -501,5 +518,37 @@ impl UserInterface for ReaderScreen {
         // Reader mode skips the tab indicator (it's a screen-reader-friendly
         // single-stream view). The active tab still drives what's read.
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn resize_to_unusable_size_keeps_the_previous_layout() {
+        let _files = crate::tools::patch::CONFIG_FILES
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let mut screen = ReaderScreen {
+            screen: Box::new(Vec::new()),
+            history: History::new(),
+            scroll_data: ScrollData::new(),
+            output_line: 23,
+            prompt_line: 24,
+            width: 80,
+            height: 24,
+            prompt_input: None,
+        };
+        for (width, height) in [(0, 0), (0, 24), (80, 0), (1, 24), (80, 1)] {
+            screen
+                .setup_with_size(width, height)
+                .unwrap_or_else(|err| panic!("{width}x{height}: {err}"));
+            assert_eq!((screen.width(), screen.height()), (80, 24));
+            screen.print_output(&Line::from("그림자가 북쪽으로 갑니다."));
+            screen.print_prompt_input("한글", 2);
+        }
+        screen.setup_with_size(100, 30).unwrap();
+        assert_eq!((screen.width(), screen.height()), (100, 30));
     }
 }

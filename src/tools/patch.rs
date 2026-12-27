@@ -147,6 +147,11 @@ pub fn migrate_v2_settings_and_servers(main_writer: Sender<Event>) {
     }
 }
 
+/// Held by tests that replace the config files and by tests that need them
+/// intact, since all tests share one config directory.
+#[cfg(test)]
+pub(crate) static CONFIG_FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 lazy_static! {
     pub static ref V2_SERVERS_PATH: PathBuf = DATA_DIR.join("v2_servers.ron");
@@ -208,6 +213,7 @@ mod patch_test {
 
     #[test]
     fn test_v2_migrator() {
+        let _files = CONFIG_FILES.lock().unwrap_or_else(|err| err.into_inner());
         let orig_hook = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
             cleanup();
