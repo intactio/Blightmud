@@ -385,7 +385,7 @@ pub(crate) fn draw_bar(
 
     let trimmed = custom_info.trim();
     let custom_info = if !trimmed.is_empty() {
-        let (max_bytes, _) = trimmed.byte_index_at_display_width(width - 4);
+        let (max_bytes, _) = trimmed.byte_index_at_display_width(width.saturating_sub(4));
         format!(
             "{} {}{}{}{} ",
             barchar,
@@ -398,7 +398,8 @@ pub(crate) fn draw_bar(
         String::new()
     };
 
-    let remainder = width - custom_info.as_str().display_width();
+    // The frame around the text is wider than a very narrow terminal.
+    let remainder = width.saturating_sub(custom_info.as_str().display_width());
     write!(screen, "{}", &custom_info)?;
     if remainder > 0 {
         screen.write_all(repeat_char(barchar, remainder).as_bytes())?;

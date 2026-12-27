@@ -12,6 +12,9 @@ use anyhow::Result;
 use super::history::History;
 use super::top_area::{TopRowOpts, TopRowSelector};
 
+/// Narrowest terminal that is drawn in: one double-width character.
+pub const MIN_TERMINAL_WIDTH: u16 = 2;
+
 #[derive(Debug)]
 pub struct TerminalSizeError;
 
